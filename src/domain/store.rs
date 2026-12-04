@@ -394,3 +394,48 @@ pub struct UpsertPageRequest {
     #[serde(default = "default_true")]
     pub published: bool,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+}
+
+impl ImageFormat {
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "image/png",
+            ImageFormat::Jpeg => "image/jpeg",
+            ImageFormat::Webp => "image/webp",
+            ImageFormat::Gif => "image/gif",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::Webp => "webp",
+            ImageFormat::Gif => "gif",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaAsset {
+    pub id: String,
+    pub sha256: String,
+    pub r2_key: String,
+    pub url: String,
+    pub format: ImageFormat,
+    pub mime_type: String,
+    pub filename: String,
+    pub raw_bytes: u64,
+    pub stored_bytes: u64,
+    pub compressed: bool,
+    pub deduplicated: bool,
+    pub created_at: DateTime<Utc>,
+}

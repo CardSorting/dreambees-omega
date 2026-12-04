@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
@@ -125,6 +126,7 @@ pub fn build_router(store: StoreService) -> Router {
         .route("/readyz", get(readyz_handler))
         .route("/api/store", get(get_store_handler))
         .route("/api/pages/:slug", get(get_page_handler))
+        .route("/api/media/:id", get(get_media_handler))
         .route("/api/catalog", get(list_catalog_handler))
         .route("/api/products/:id", get(get_product_handler))
         .route("/api/cart", get(get_cart_handler))
@@ -181,6 +183,11 @@ pub fn build_router(store: StoreService) -> Router {
             get(admin_list_pages_handler).post(admin_upsert_page_handler),
         )
         .route("/api/admin/pages/:slug", delete(admin_delete_page_handler))
+        .route(
+            "/api/admin/media",
+            get(admin_list_media_handler).post(admin_upload_media_handler),
+        )
+        .route("/api/admin/media/:id", delete(admin_delete_media_handler))
         .route("/api/admin/stats", get(admin_stats_handler))
         .route("/api/admin/compact", post(admin_compact_handler))
         .with_state(state);
@@ -813,6 +820,72 @@ async fn admin_compact_handler(State(state): State<AppState>, headers: HeaderMap
     }
     match state.store.force_compact() {
         Ok(()) => Json(json!({ "compacted": true })).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn get_media_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.store.get_media(&id) {
+        Ok(Some((asset, bytes))) => {
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            let headers = resp.headers_mut();
+            if let Ok(ct) = HeaderValue::from_str(&asset.mime_type) {
+                headers.insert(header::CONTENT_TYPE, ct);
+            }
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", asset.sha256)) {
+                headers.insert(header::ETAG, etag);
+            }
+            resp
+        }
+        Ok(None) => map_error(FabricError::NotFound(format!("media '{id}' not found"))),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn admin_list_media_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_admin(&state.store, &headers) {
+        return map_error(e);
+    }
+    let media = state.store.list_media();
+    Json(json!({ "media": media })).into_response()
+}
+
+async fn admin_upload_media_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = require_admin(&state.store, &headers) {
+        return map_error(e);
+    }
+    let filename = headers
+        .get("x-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("upload");
+    match state.store.upload_media(filename, &body) {
+        Ok(asset) => (StatusCode::CREATED, Json(asset)).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn admin_delete_media_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = require_admin(&state.store, &headers) {
+        return map_error(e);
+    }
+    match state.store.delete_media(&id) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
         Err(e) => map_error(e),
     }
 }

@@ -9,10 +9,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::domain::FabricError;
+use crate::infrastructure::cas_codec::{decode_cas_object, encode_cas_object, CasObjectHeader};
 use crate::infrastructure::r2_coherence::{
     acquire_lock_at, atomic_write_file, write_new_file_exclusive, DiskFileLock,
 };
 use crate::plumbing::sync::SharedState;
+
+#[derive(Debug, Clone)]
+pub struct CasPutResult {
+    pub key: String,
+    pub sha256: String,
+    pub raw_len: u64,
+    pub stored_len: u64,
+    pub compressed: bool,
+    pub deduplicated: bool,
+}
 
 #[derive(Clone, Default)]
 pub struct R2ObjectStore {
@@ -208,5 +219,67 @@ impl R2ObjectStore {
         } else {
             Ok(None)
         }
+    }
+
+    /// Encodes `raw` using the `HCASOBJ` v1 compression data kernel and stores it at
+    /// `{prefix}/{sha256}.hcas` via `put_if_absent` (content-addressed deduplication).
+    pub fn put_compressed_cas(
+        &self,
+        prefix: &str,
+        raw: &[u8],
+    ) -> Result<CasPutResult, FabricError> {
+        let trimmed = prefix.trim_end_matches('/');
+        let (frame, header) = encode_cas_object(raw)?;
+        let sha256 = header.sha256_hex();
+        let key = if trimmed.is_empty() {
+            format!("{sha256}.hcas")
+        } else {
+            format!("{trimmed}/{sha256}.hcas")
+        };
+        let inserted = self.put_if_absent(&key, &frame)?;
+        Ok(CasPutResult {
+            key,
+            sha256,
+            raw_len: header.raw_len,
+            stored_len: frame.len() as u64,
+            compressed: header.is_compressed(),
+            deduplicated: !inserted,
+        })
+    }
+
+    /// Encodes `raw` using the `HCASOBJ` v1 compression data kernel and writes to `key`.
+    pub fn put_bytes_compressed(
+        &self,
+        key: &str,
+        raw: &[u8],
+    ) -> Result<CasObjectHeader, FabricError> {
+        let (frame, header) = encode_cas_object(raw)?;
+        self.put_bytes(key, &frame)?;
+        Ok(header)
+    }
+
+    /// Reads `key` from R2 and decodes strict `HCASOBJ` v1 with SHA-256 verification.
+    pub fn get_decompressed(
+        &self,
+        key: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<Option<Vec<u8>>, FabricError> {
+        let rel = Self::validate_key(key)?;
+        if let Some(encoded) = self.objects.read().get(key) {
+            let (raw, _) = decode_cas_object(encoded, expected_sha256)?;
+            return Ok(Some(raw));
+        }
+        if let Some(ref root) = self.root_dir {
+            let full = root.join(&rel);
+            if full.exists() {
+                let encoded = fs::read(&full)
+                    .map_err(|e| FabricError::Internal(format!("R2 read failed: {e}")))?;
+                let (raw, _) = decode_cas_object(&encoded, expected_sha256)?;
+                self.cache_bytes.fetch_add(encoded.len(), Ordering::Relaxed);
+                self.objects.write().insert(key.to_string(), encoded);
+                return Ok(Some(raw));
+            }
+        }
+        Ok(None)
     }
 }

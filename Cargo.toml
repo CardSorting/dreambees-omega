@@ -19,6 +19,7 @@ aes-gcm = "0.10"
 argon2 = "0.5"
 sha2 = "0.10"
 hex = "0.4"
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 thiserror = "1"
 parking_lot = "0.12"
 heav3ns-press = { path = "HEAV3NS-PRESS" }

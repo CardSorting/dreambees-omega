@@ -10,13 +10,13 @@ use uuid::Uuid;
 use crate::domain::{
     AddCartItemRequest, AdjustInventoryRequest, AuthResponse, Cart, CartItem, CartStatus,
     ChangePasswordRequest, CheckoutCartRequest, CreateProductRequest, CreatePromotionRequest,
-    DiscountType, FabricError, FulfillOrderRequest, LoginRequest, Order, OrderItem, OrderStatus,
-    Product, ProductStatus, PromoValidationResult, Promotion, PublicUser, RegisterRequest,
-    StoreConfig, StorePage, TransitionOrderRequest, UpdateCartItemRequest, UpdateProductRequest,
-    UpdateStoreConfigRequest, UpsertPageRequest, UserAccount, UserRole, UserSession,
-    ValidatePromoRequest,
+    DiscountType, FabricError, FulfillOrderRequest, LoginRequest, MediaAsset, Order, OrderItem,
+    OrderStatus, Product, ProductStatus, PromoValidationResult, Promotion, PublicUser,
+    RegisterRequest, StoreConfig, StorePage, TransitionOrderRequest, UpdateCartItemRequest,
+    UpdateProductRequest, UpdateStoreConfigRequest, UpsertPageRequest, UserAccount, UserRole,
+    UserSession, ValidatePromoRequest,
 };
-use crate::infrastructure::PressBridge;
+use crate::infrastructure::{MediaStore, PressBridge};
 use crate::ledger::{
     generate_order_number, D1Ledger, LedgerState, LedgerWalEntry, PersistenceStats,
 };
@@ -34,16 +34,19 @@ pub struct StoreService {
     ledger: D1Ledger,
     r2: R2ObjectStore,
     press: PressBridge,
+    media: MediaStore,
     cart_locks: std::sync::Arc<StripedLocks<128>>,
     login_failures: SharedState<HashMap<String, (u32, DateTime<Utc>)>>,
 }
 
 impl StoreService {
     pub fn new(ledger: D1Ledger, r2: R2ObjectStore, press: PressBridge) -> Self {
+        let media = MediaStore::new(r2.clone());
         Self {
             ledger,
             r2,
             press,
+            media,
             cart_locks: std::sync::Arc::new(StripedLocks::new()),
             login_failures: SharedState::default(),
         }
@@ -59,6 +62,26 @@ impl StoreService {
 
     pub fn force_compact(&self) -> Result<(), FabricError> {
         self.ledger.force_compact()
+    }
+
+    // -------------------------------------------------------------------------
+    // R2 Media & HCASOBJ Compression Store
+    // -------------------------------------------------------------------------
+
+    pub fn upload_media(&self, filename: &str, bytes: &[u8]) -> Result<MediaAsset, FabricError> {
+        self.media.upload(filename, bytes)
+    }
+
+    pub fn get_media(&self, id: &str) -> Result<Option<(MediaAsset, Vec<u8>)>, FabricError> {
+        self.media.get_bytes(id)
+    }
+
+    pub fn list_media(&self) -> Vec<MediaAsset> {
+        self.media.list()
+    }
+
+    pub fn delete_media(&self, id: &str) -> Result<bool, FabricError> {
+        self.media.delete(id)
     }
 
     // -------------------------------------------------------------------------

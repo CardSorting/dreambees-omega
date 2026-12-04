@@ -603,3 +603,175 @@ async fn cart_syncs_price_updates_and_duplicate_product_titles_get_unique_slugs(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cart2["subtotal_cents"].as_u64().unwrap(), 6000);
 }
+
+#[test]
+fn hcasobj_compression_kernel_compresses_and_falls_back_to_raw() {
+    use dreambees_omega::infrastructure::cas_codec::{decode_cas_object, encode_cas_object};
+
+    // Compressible payload: repetitive text/bytes should compress with zlib
+    let repetitive = vec![b'A'; 4096];
+    let (frame, hdr) = encode_cas_object(&repetitive).expect("encode repetitive");
+    assert!(hdr.is_compressed());
+    assert!(frame.len() < repetitive.len());
+    let (decoded, parsed_hdr) =
+        decode_cas_object(&frame, Some(&hdr.sha256_hex())).expect("decode repetitive");
+    assert_eq!(decoded, repetitive);
+    assert!(parsed_hdr.is_compressed());
+
+    // Non-HCASOBJ legacy raw payloads are strictly rejected
+    assert!(decode_cas_object(b"legacy-raw-payload", None).is_err());
+
+    // Incompressible payload: pseudo-random bytes should fall back to raw (zero bloat)
+    let mut rng_bytes = Vec::with_capacity(256);
+    let mut x: u32 = 0x1234_5678;
+    for _ in 0..256 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        rng_bytes.push((x & 0xff) as u8);
+    }
+    let (raw_frame, raw_hdr) = encode_cas_object(&rng_bytes).expect("encode random");
+    assert!(!raw_hdr.is_compressed());
+    assert_eq!(raw_frame.len(), 60 + rng_bytes.len());
+    let (decoded_raw, _) = decode_cas_object(&raw_frame, None).expect("decode random");
+    assert_eq!(decoded_raw, rng_bytes);
+
+    // Tampered payload must fail SHA-256 verification
+    let mut tampered = raw_frame.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    assert!(decode_cas_object(&tampered, None).is_err());
+}
+
+#[tokio::test]
+async fn media_store_syncs_compressed_cas_with_r2_and_deduplicates_across_restarts() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Minimal valid PNG header + repetitive IEND-like padding so it's both valid PNG & compressible
+    let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png_bytes.extend_from_slice(&[0u8; 512]);
+
+    let (asset1_id, asset2_id, sha256) = {
+        let store = build_store_service(Some(tmp.path())).expect("build store");
+        let app = build_router(store);
+        let (_, adm) = json_req(
+            &app,
+            "POST",
+            "/api/auth/login",
+            None,
+            None,
+            Some(json!({ "email": "admin@dreambees.local", "password": "admin12345" })),
+        )
+        .await;
+        let adm_tok = adm["token"].as_str().unwrap();
+
+        // 1. Reject non-image / XSS payload
+        let bad_req = Request::builder()
+            .method("POST")
+            .uri("/api/admin/media")
+            .header("authorization", format!("Bearer {adm_tok}"))
+            .header("x-filename", "evil.html")
+            .body(Body::from("<script>alert(1)</script>"))
+            .unwrap();
+        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Upload valid PNG -> compressed & stored in R2
+        let req1 = Request::builder()
+            .method("POST")
+            .uri("/api/admin/media")
+            .header("authorization", format!("Bearer {adm_tok}"))
+            .header("x-filename", "../hero-banner.png")
+            .body(Body::from(png_bytes.clone()))
+            .unwrap();
+        let resp1 = app.clone().oneshot(req1).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::CREATED);
+        let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+        let asset1: serde_json::Value = serde_json::from_slice(&body1).unwrap();
+        assert_eq!(asset1["filename"], "hero-banner.png");
+        assert_eq!(asset1["mime_type"], "image/png");
+        assert_eq!(asset1["compressed"], true);
+        assert_eq!(asset1["deduplicated"], false);
+
+        // 3. Upload identical PNG -> deduplicated in R2 CAS
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/api/admin/media")
+            .header("authorization", format!("Bearer {adm_tok}"))
+            .header("x-filename", "copy.png")
+            .body(Body::from(png_bytes.clone()))
+            .unwrap();
+        let resp2 = app.clone().oneshot(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::CREATED);
+        let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
+        let asset2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(asset2["deduplicated"], true);
+        assert_eq!(asset1["sha256"], asset2["sha256"]);
+
+        (
+            asset1["id"].as_str().unwrap().to_string(),
+            asset2["id"].as_str().unwrap().to_string(),
+            asset1["sha256"].as_str().unwrap().to_string(),
+        )
+    };
+
+    // 4. Reopen from disk R2 -> assets survive restart and serve decoded bytes
+    let reopened = build_store_service(Some(tmp.path())).expect("reopen store");
+    let app2 = build_router(reopened);
+    let (_, adm2) = json_req(
+        &app2,
+        "POST",
+        "/api/auth/login",
+        None,
+        None,
+        Some(json!({ "email": "admin@dreambees.local", "password": "admin12345" })),
+    )
+    .await;
+    let adm_tok2 = adm2["token"].as_str().unwrap().to_string();
+
+    let get_req = Request::builder()
+        .method("GET")
+        .uri(format!("/api/media/{asset1_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let get_resp = app2.clone().oneshot(get_req).await.unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(get_resp.headers().get("content-type").unwrap(), "image/png");
+    let served = get_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(served.as_ref(), png_bytes.as_slice());
+
+    // 5. Deleting asset1 keeps CAS blob (asset2 still references it); deleting asset2 removes blob
+    let (st, _) = json_req(
+        &app2,
+        "DELETE",
+        &format!("/api/admin/media/{asset1_id}"),
+        Some(&adm_tok2),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let blob_path = tmp
+        .path()
+        .join("r2")
+        .join("media")
+        .join("blobs")
+        .join(format!("{sha256}.hcas"));
+    assert!(blob_path.exists());
+
+    let (st, _) = json_req(
+        &app2,
+        "DELETE",
+        &format!("/api/admin/media/{asset2_id}"),
+        Some(&adm_tok2),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!blob_path.exists());
+}

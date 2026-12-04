@@ -7,6 +7,7 @@ Behavior, interface, and documentation changes are recorded in [`docs/changelog/
 ## Unreleased Highlights
 
 - **Single-Tenant Storefront, WAL/CAS Database Kernel & HEAV3NS-PRESS Integration** ([`src/ledger.rs`](src/ledger.rs), [`src/storage.rs`](src/storage.rs), [`src/infrastructure/press_bridge.rs`](src/infrastructure/press_bridge.rs), [`src/core/store_service.rs`](src/core/store_service.rs), [`src/api.rs`](src/api.rs), [`frontend/src/App.tsx`](frontend/src/App.tsx))
+- **HCASOBJ v1 Compression Data Kernel & R2 Media Store** ([`src/infrastructure/cas_codec.rs`](src/infrastructure/cas_codec.rs), [`src/infrastructure/media_store.rs`](src/infrastructure/media_store.rs), [`src/storage.rs`](src/storage.rs), [`src/api.rs`](src/api.rs))
 - **Security, Atomicity & Durability Hardening** ([`src/ledger.rs`](src/ledger.rs), [`src/core/store_service.rs`](src/core/store_service.rs), [`src/api.rs`](src/api.rs), [`tests/store_and_kernel.rs`](tests/store_and_kernel.rs))
 - **Storefront & Admin UX Enhancements** ([`frontend/src/components/Layout.tsx`](frontend/src/components/Layout.tsx), [`frontend/src/pages/CatalogPage.tsx`](frontend/src/pages/CatalogPage.tsx), [`frontend/src/pages/CartPage.tsx`](frontend/src/pages/CartPage.tsx), [`frontend/src/pages/TrackOrderPage.tsx`](frontend/src/pages/TrackOrderPage.tsx), [`frontend/src/pages/AccountPage.tsx`](frontend/src/pages/AccountPage.tsx), [`frontend/src/pages/AdminPage.tsx`](frontend/src/pages/AdminPage.tsx))
 
