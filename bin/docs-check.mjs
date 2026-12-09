@@ -168,7 +168,12 @@ for (const file of markdownFiles) {
   const rel = relative(file);
   const markdown = fs.readFileSync(file, "utf8");
   const layer = expectedLayer(rel);
-  const header = markdown.slice(0, 10_000).match(/^<!--\s*\[LAYER:\s*(DOMAIN|CORE|INFRASTRUCTURE|PLUMBING|UI)\s*\]\s*-->/);
+  const withoutFrontmatter = markdown
+    .slice(0, 10_000)
+    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
+  const header = withoutFrontmatter.match(
+    /^\s*<!--\s*\[LAYER:\s*(DOMAIN|CORE|INFRASTRUCTURE|PLUMBING|UI)\s*\]\s*-->/,
+  );
   if (!header) errors.push(`${rel} must start with <!-- [LAYER: ${layer}] -->`);
   else if (header[1] !== layer) errors.push(`${rel} is tagged ${header[1]}, expected ${layer}`);
   checkLinks(file, markdown);

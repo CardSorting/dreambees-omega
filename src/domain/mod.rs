@@ -3,6 +3,8 @@
 
 pub mod errors;
 pub mod store;
+pub mod workload;
 
 pub use errors::FabricError;
 pub use store::*;
+pub use workload::*;

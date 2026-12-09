@@ -1,6 +1,6 @@
 // [LAYER: UI]
 import { useCallback, useEffect, useState } from "react";
-import { Database, Package, Plus, RefreshCw, ShieldAlert } from "lucide-react";
+import { Database, Package, Plus, RefreshCw, ShieldAlert, Upload } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../context/StoreContext";
 import {
@@ -10,6 +10,7 @@ import {
   type Product,
   type Promotion,
   type StorePage,
+  type StreamStageFrame,
 } from "../types/store";
 
 export function AdminPage() {
@@ -24,6 +25,9 @@ export function AdminPage() {
     persistence: PersistenceStats;
     storage: { objects: number; bytes: number };
   } | null>(null);
+  const [compactStage, setCompactStage] = useState<StreamStageFrame | null>(null);
+  const [bulkJson, setBulkJson] = useState("");
+  const [bulkStage, setBulkStage] = useState<StreamStageFrame | null>(null);
 
   // New product form
   const [sku, setSku] = useState("");
@@ -193,11 +197,33 @@ export function AdminPage() {
 
   const handleCompact = async () => {
     try {
-      await api.adminCompact();
+      setCompactStage(null);
+      await api.adminCompactStream((frame) => setCompactStage(frame));
       notify("WAL compacted to snapshot");
       await loadAll();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Compaction failed", "err");
+    }
+  };
+
+  const handleBulkImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const parsed = JSON.parse(bulkJson);
+      const items = Array.isArray(parsed) ? parsed : parsed?.products;
+      if (!Array.isArray(items) || items.length === 0) {
+        notify("Provide a JSON array of products to import", "err");
+        return;
+      }
+      setBulkStage(null);
+      const result = await api.adminBulkCreateProductsStream(items, (frame) => setBulkStage(frame));
+      setBulkJson("");
+      notify(
+        `Bulk imported ${result.created.length} products (${result.failed.length} skipped) in ${result.elapsed_ms}ms`,
+      );
+      await loadAll();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Bulk import failed", "err");
     }
   };
 
@@ -273,6 +299,27 @@ export function AdminPage() {
             <textarea placeholder="Description" rows={2} value={desc} onChange={(e) => setDesc(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
             <button type="submit" className="w-full rounded-lg bg-slate-900 py-2 text-sm font-semibold text-white hover:bg-slate-800 cursor-pointer">
               Create Product
+            </button>
+          </form>
+
+          <form onSubmit={handleBulkImport} className="rounded-xl border border-slate-200 bg-white p-5 space-y-3 h-fit lg:col-start-1">
+            <h2 className="font-bold text-slate-900 flex items-center gap-1.5 text-sm">
+              <Upload className="h-4 w-4 text-amber-600" /> Bulk Import (Single-Fsync SSE)
+            </h2>
+            <textarea
+              rows={3}
+              placeholder='[{"sku":"BULK-01","title":"Item","description":"Desc","category":"General","price_cents":1999,"stock_quantity":10}]'
+              value={bulkJson}
+              onChange={(e) => setBulkJson(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono"
+            />
+            {bulkStage && (
+              <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-[11px] font-mono text-slate-700">
+                [{bulkStage.percent}%] {bulkStage.stage}: {bulkStage.message}
+              </div>
+            )}
+            <button type="submit" className="w-full rounded-lg border border-slate-900 py-1.5 text-xs font-semibold text-slate-900 hover:bg-slate-50 cursor-pointer">
+              Stream Bulk Import
             </button>
           </form>
 
@@ -572,6 +619,11 @@ export function AdminPage() {
                 Compact WAL
               </button>
             </div>
+            {compactStage && (
+              <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-mono text-amber-900">
+                [{compactStage.percent}%] {compactStage.stage} — {compactStage.message}
+              </div>
+            )}
             {stats && (
               <dl className="grid grid-cols-2 gap-3 text-xs">
                 <div className="rounded-lg bg-slate-50 p-3">

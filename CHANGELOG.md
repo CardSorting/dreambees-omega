@@ -6,6 +6,7 @@ Behavior, interface, and documentation changes are recorded in [`docs/changelog/
 <!-- AUTOROLL:START -->
 ## Unreleased Highlights
 
+- **Zenith Workload Isolation, Single-Fsync WAL Batching & Streaming** ([`src/domain/workload/mod.rs`](src/domain/workload/mod.rs), [`src/core/workload_isolation/mod.rs`](src/core/workload_isolation/mod.rs), [`src/ui/mod.rs`](src/ui/mod.rs), [`src/ledger.rs`](src/ledger.rs), [`docs/zenith-workload-isolation-and-streaming/README.md`](docs/zenith-workload-isolation-and-streaming/README.md))
 - **Single-Tenant Storefront, WAL/CAS Database Kernel & HEAV3NS-PRESS Integration** ([`src/ledger.rs`](src/ledger.rs), [`src/storage.rs`](src/storage.rs), [`src/infrastructure/press_bridge.rs`](src/infrastructure/press_bridge.rs), [`src/core/store_service.rs`](src/core/store_service.rs), [`src/api.rs`](src/api.rs), [`frontend/src/App.tsx`](frontend/src/App.tsx))
 - **HCASOBJ v1 Compression Data Kernel & R2 Media Store** ([`src/infrastructure/cas_codec.rs`](src/infrastructure/cas_codec.rs), [`src/infrastructure/media_store.rs`](src/infrastructure/media_store.rs), [`src/storage.rs`](src/storage.rs), [`src/api.rs`](src/api.rs))
 - **Security, Atomicity & Durability Hardening** ([`src/ledger.rs`](src/ledger.rs), [`src/core/store_service.rs`](src/core/store_service.rs), [`src/api.rs`](src/api.rs), [`tests/store_and_kernel.rs`](tests/store_and_kernel.rs))

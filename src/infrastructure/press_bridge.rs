@@ -3,6 +3,8 @@
 //! Markdown rendering, slugification, and SHA-256 content-addressed storage.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use chrono::Utc;
 use heav3ns_press::plumbing::hash::sha256_digest;
@@ -17,6 +19,7 @@ use crate::storage::R2ObjectStore;
 pub struct PressBridge {
     r2: R2ObjectStore,
     pages: SharedState<HashMap<String, StorePage>>,
+    epoch: Arc<AtomicU64>,
 }
 
 impl PressBridge {
@@ -34,7 +37,12 @@ impl PressBridge {
         Self {
             r2,
             pages: SharedState::new(loaded),
+            epoch: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     pub fn upsert_page(&self, req: UpsertPageRequest) -> Result<StorePage, FabricError> {
@@ -96,6 +104,7 @@ impl PressBridge {
             .map_err(|e| FabricError::Internal(format!("failed to serialize page: {e}")))?;
         self.r2.put_bytes(&page_key, &json_bytes)?;
         self.pages.write().insert(raw_slug, page.clone());
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         Ok(page)
     }
 
@@ -122,6 +131,10 @@ impl PressBridge {
     pub fn delete_page(&self, slug: &str) -> Result<bool, FabricError> {
         let page_key = format!("press/pages/{slug}.json");
         self.r2.delete_key(&page_key)?;
-        Ok(self.pages.write().remove(slug).is_some())
+        let removed = self.pages.write().remove(slug).is_some();
+        if removed {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(removed)
     }
 }

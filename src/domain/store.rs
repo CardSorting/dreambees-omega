@@ -130,6 +130,26 @@ pub struct AdjustInventoryRequest {
     pub delta: i32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkCreateProductsRequest {
+    pub products: Vec<CreateProductRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkProductFailure {
+    pub index: usize,
+    pub sku: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkCreateProductsResponse {
+    pub created: Vec<Product>,
+    pub failed: Vec<BulkProductFailure>,
+    pub committed_in_single_fsync: bool,
+    pub elapsed_ms: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CartStatus {

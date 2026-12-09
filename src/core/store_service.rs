@@ -1,20 +1,21 @@
 // [LAYER: CORE]
 //! Single-tenant store, catalog, cart, checkout, order, promotion, auth, and CMS page orchestration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use heav3ns_press::plumbing::slug::slugify;
 use uuid::Uuid;
 
 use crate::domain::{
-    AddCartItemRequest, AdjustInventoryRequest, AuthResponse, Cart, CartItem, CartStatus,
-    ChangePasswordRequest, CheckoutCartRequest, CreateProductRequest, CreatePromotionRequest,
-    DiscountType, FabricError, FulfillOrderRequest, LoginRequest, MediaAsset, Order, OrderItem,
-    OrderStatus, Product, ProductStatus, PromoValidationResult, Promotion, PublicUser,
-    RegisterRequest, StoreConfig, StorePage, TransitionOrderRequest, UpdateCartItemRequest,
-    UpdateProductRequest, UpdateStoreConfigRequest, UpsertPageRequest, UserAccount, UserRole,
-    UserSession, ValidatePromoRequest,
+    AddCartItemRequest, AdjustInventoryRequest, AuthResponse, BulkCreateProductsResponse,
+    BulkProductFailure, Cart, CartItem, CartStatus, ChangePasswordRequest, CheckoutCartRequest,
+    CreateProductRequest, CreatePromotionRequest, DiscountType, FabricError, FulfillOrderRequest,
+    LoginRequest, MediaAsset, Order, OrderItem, OrderStatus, Product, ProductStatus,
+    PromoValidationResult, Promotion, PublicUser, RegisterRequest, StoreConfig, StorePage,
+    TransitionOrderRequest, UpdateCartItemRequest, UpdateProductRequest, UpdateStoreConfigRequest,
+    UpsertPageRequest, UserAccount, UserRole, UserSession, ValidatePromoRequest,
 };
 use crate::infrastructure::{MediaStore, PressBridge};
 use crate::ledger::{
@@ -64,12 +65,32 @@ impl StoreService {
         self.ledger.force_compact()
     }
 
+    pub fn catalog_epoch(&self) -> u64 {
+        self.ledger.catalog_epoch()
+    }
+
+    pub fn store_epoch(&self) -> u64 {
+        self.ledger.store_epoch()
+    }
+
+    pub fn pages_epoch(&self) -> u64 {
+        self.press.epoch()
+    }
+
+    pub fn media_epoch(&self) -> u64 {
+        self.media.epoch()
+    }
+
     // -------------------------------------------------------------------------
     // R2 Media & HCASOBJ Compression Store
     // -------------------------------------------------------------------------
 
     pub fn upload_media(&self, filename: &str, bytes: &[u8]) -> Result<MediaAsset, FabricError> {
         self.media.upload(filename, bytes)
+    }
+
+    pub fn get_media_metadata(&self, id: &str) -> Option<MediaAsset> {
+        self.media.get_metadata(id)
     }
 
     pub fn get_media(&self, id: &str) -> Result<Option<(MediaAsset, Vec<u8>)>, FabricError> {
@@ -642,6 +663,141 @@ impl StoreService {
         })
     }
 
+    /// Creates a batch of products atomically in a single WAL `write_all` + `sync_data()` (`O(1)` fsync).
+    /// Invalid or duplicate-SKU items are reported in `failed` without aborting valid items.
+    pub fn bulk_create_products(
+        &self,
+        items: Vec<CreateProductRequest>,
+    ) -> Result<BulkCreateProductsResponse, FabricError> {
+        const MAX_BULK_PRODUCTS: usize = 250;
+        if items.is_empty() {
+            return Err(FabricError::BadRequest(
+                "products batch cannot be empty".to_string(),
+            ));
+        }
+        if items.len() > MAX_BULK_PRODUCTS {
+            return Err(FabricError::BadRequest(format!(
+                "bulk import exceeds {MAX_BULK_PRODUCTS} product limit per batch"
+            )));
+        }
+        let started = Instant::now();
+        let now = Utc::now();
+
+        let (created, failed) = self.ledger.commit_batch(|state, base_seq| {
+            let mut existing_skus: HashSet<String> = state
+                .products
+                .values()
+                .map(|p| p.sku.to_ascii_lowercase())
+                .collect();
+            let mut existing_slugs: HashSet<String> =
+                state.products.values().map(|p| p.slug.clone()).collect();
+
+            let mut entries = Vec::with_capacity(items.len());
+            let mut created = Vec::with_capacity(items.len());
+            let mut failed = Vec::new();
+            let mut seq = base_seq;
+
+            for (index, req) in items.into_iter().enumerate() {
+                let sku = req.sku.trim().to_string();
+                let title = req.title.trim().to_string();
+                if sku.is_empty() || title.is_empty() {
+                    failed.push(BulkProductFailure {
+                        index,
+                        sku,
+                        error: "sku and title are required".to_string(),
+                    });
+                    continue;
+                }
+                if sku.len() > 64 || sku.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    failed.push(BulkProductFailure {
+                        index,
+                        sku,
+                        error: "sku must be <= 64 chars with no whitespace".to_string(),
+                    });
+                    continue;
+                }
+                if title.len() > 200 || req.description.len() > 5000 {
+                    failed.push(BulkProductFailure {
+                        index,
+                        sku,
+                        error: "title (<=200) or description (<=5000) exceeds length limit"
+                            .to_string(),
+                    });
+                    continue;
+                }
+                if let Err(err) = Self::validate_image_url(&req.image_url) {
+                    failed.push(BulkProductFailure {
+                        index,
+                        sku,
+                        error: err.to_string(),
+                    });
+                    continue;
+                }
+                let sku_lower = sku.to_ascii_lowercase();
+                if !existing_skus.insert(sku_lower) {
+                    failed.push(BulkProductFailure {
+                        index,
+                        sku: sku.clone(),
+                        error: format!("SKU '{sku}' already exists"),
+                    });
+                    continue;
+                }
+
+                let base_slug = req
+                    .slug
+                    .as_deref()
+                    .map(slugify)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| slugify(&title));
+                let mut unique_slug = base_slug.clone();
+                let mut suffix = 2u32;
+                while existing_slugs.contains(&unique_slug) {
+                    unique_slug = format!("{base_slug}-{suffix}");
+                    suffix += 1;
+                }
+                existing_slugs.insert(unique_slug.clone());
+
+                let product = Product {
+                    id: format!("prod_{}", Uuid::new_v4().simple()),
+                    sku,
+                    title,
+                    slug: unique_slug,
+                    description: req.description.trim().to_string(),
+                    category: if req.category.trim().is_empty() {
+                        "General".to_string()
+                    } else {
+                        req.category.trim().to_string()
+                    },
+                    price_cents: req.price_cents,
+                    compare_at_price_cents: req.compare_at_price_cents,
+                    currency: state.store_config.currency.clone(),
+                    stock_quantity: req.stock_quantity,
+                    reserved_quantity: 0,
+                    image_url: req.image_url,
+                    tags: req.tags,
+                    status: req.status.unwrap_or(ProductStatus::Active),
+                    featured: req.featured,
+                    created_at: now,
+                    updated_at: now,
+                };
+                entries.push(LedgerWalEntry::UpsertProduct {
+                    seq,
+                    product: product.clone(),
+                });
+                created.push(product);
+                seq = seq.saturating_add(1);
+            }
+            Ok((entries, (created, failed)))
+        })?;
+
+        Ok(BulkCreateProductsResponse {
+            committed_in_single_fsync: !created.is_empty(),
+            created,
+            failed,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
     // -------------------------------------------------------------------------
     // Cart & Checkout
     // -------------------------------------------------------------------------
@@ -1065,14 +1221,13 @@ impl StoreService {
             }
         }
 
-        self.ledger.commit(|state, seq| {
+        self.ledger.commit_batch(|state, seq| {
+            // Re-check idempotency under tx_lock so concurrent identical checkouts return the
+            // exact same Order idempotently without writing a duplicate WAL entry.
             if let Some(ref idem) = req.idempotency_key {
                 if let Some(oid) = state.committed_tx_outcomes.get(idem) {
                     if let Some(existing) = state.orders.get(oid) {
-                        return Err(FabricError::Conflict(format!(
-                            "duplicate checkout idempotency_key for order {}",
-                            existing.order_number
-                        )));
+                        return Ok((Vec::new(), existing.clone()));
                     }
                 }
             }
@@ -1163,13 +1318,13 @@ impl StoreService {
             };
 
             Ok((
-                LedgerWalEntry::RecordCheckout {
+                vec![LedgerWalEntry::RecordCheckout {
                     seq,
                     order: order.clone(),
                     cart_owner_key: owner_key.to_string(),
                     promo_code: cart.promo_code,
                     idempotency_key: req.idempotency_key,
-                },
+                }],
                 order,
             ))
         })
@@ -1538,9 +1693,7 @@ impl StoreService {
                     featured: false,
                 },
             ];
-            for item in samples {
-                self.create_product(item)?;
-            }
+            let _ = self.bulk_create_products(samples)?;
         }
 
         if !has_promos {

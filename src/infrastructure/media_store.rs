@@ -7,6 +7,8 @@
 //! - `media/meta/{id}.json`: Compressed `MediaAsset` manifest linking an asset ID to its CAS blob.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use chrono::Utc;
 use uuid::Uuid;
@@ -29,6 +31,7 @@ struct MediaIndex {
 pub struct MediaStore {
     r2: R2ObjectStore,
     index: SharedState<MediaIndex>,
+    epoch: Arc<AtomicU64>,
 }
 
 impl MediaStore {
@@ -47,7 +50,16 @@ impl MediaStore {
         Self {
             r2,
             index: SharedState::new(index),
+            epoch: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn get_metadata(&self, id: &str) -> Option<MediaAsset> {
+        self.index.read().assets.get(id).cloned()
     }
 
     pub fn upload(&self, raw_filename: &str, bytes: &[u8]) -> Result<MediaAsset, FabricError> {
@@ -91,6 +103,7 @@ impl MediaStore {
             *idx.blob_refs.entry(asset.sha256.clone()).or_insert(0) += 1;
             idx.assets.insert(id, asset.clone());
         }
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         Ok(asset)
     }
 
@@ -136,6 +149,7 @@ impl MediaStore {
         if last_ref {
             self.r2.delete_key(&asset.r2_key)?;
         }
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         Ok(true)
     }
 }

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::domain::FabricError;
@@ -14,6 +14,8 @@ use crate::infrastructure::r2_coherence::{
     acquire_lock_at, atomic_write_file, write_new_file_exclusive, DiskFileLock,
 };
 use crate::plumbing::sync::SharedState;
+
+pub type BatchGetEntry = (String, Option<Vec<u8>>);
 
 #[derive(Debug, Clone)]
 pub struct CasPutResult {
@@ -29,12 +31,20 @@ pub struct CasPutResult {
 pub struct R2ObjectStore {
     pub(crate) objects: SharedState<HashMap<String, Vec<u8>>>,
     pub(crate) cache_bytes: Arc<AtomicUsize>,
+    pub(crate) write_epoch: Arc<AtomicU64>,
+    pub(crate) prefix_epochs: SharedState<HashMap<String, u64>>,
     pub(crate) root_dir: Option<PathBuf>,
 }
 
 impl R2ObjectStore {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            objects: SharedState::default(),
+            cache_bytes: Arc::new(AtomicUsize::new(0)),
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            prefix_epochs: SharedState::default(),
+            root_dir: None,
+        }
     }
 
     pub fn open(root_dir: impl Into<PathBuf>) -> Result<Self, FabricError> {
@@ -47,8 +57,25 @@ impl R2ObjectStore {
         Ok(Self {
             objects: SharedState::new(loaded),
             cache_bytes: Arc::new(AtomicUsize::new(loaded_bytes)),
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            prefix_epochs: SharedState::default(),
             root_dir: Some(dir),
         })
+    }
+
+    fn bump_key_epoch(&self, key: &str) {
+        let next = self.write_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let prefix = key.split('/').next().unwrap_or("");
+        self.prefix_epochs.write().insert(prefix.to_string(), next);
+    }
+
+    pub fn write_epoch(&self) -> u64 {
+        self.write_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn prefix_epoch(&self, prefix: &str) -> u64 {
+        let top = prefix.trim_end_matches('/').split('/').next().unwrap_or("");
+        self.prefix_epochs.read().get(top).copied().unwrap_or(1)
     }
 
     pub fn root_dir(&self) -> Option<&Path> {
@@ -128,6 +155,8 @@ impl R2ObjectStore {
             self.cache_bytes
                 .fetch_sub(prev_len - bytes.len(), Ordering::Relaxed);
         }
+        drop(map);
+        self.bump_key_epoch(key);
         Ok(())
     }
 
@@ -150,6 +179,8 @@ impl R2ObjectStore {
         }
         map.insert(key.to_string(), bytes.to_vec());
         self.cache_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+        drop(map);
+        self.bump_key_epoch(key);
         Ok(true)
     }
 
@@ -163,7 +194,16 @@ impl R2ObjectStore {
             if full.exists() {
                 let bytes = fs::read(&full)
                     .map_err(|e| FabricError::Internal(format!("R2 read failed: {e}")))?;
-                self.objects.write().insert(key.to_string(), bytes.clone());
+                let mut map = self.objects.write();
+                let prev_len = map.get(key).map(|v| v.len()).unwrap_or(0);
+                map.insert(key.to_string(), bytes.clone());
+                if bytes.len() >= prev_len {
+                    self.cache_bytes
+                        .fetch_add(bytes.len() - prev_len, Ordering::Relaxed);
+                } else {
+                    self.cache_bytes
+                        .fetch_sub(prev_len - bytes.len(), Ordering::Relaxed);
+                }
                 return Ok(Some(bytes));
             }
         }
@@ -182,10 +222,20 @@ impl R2ObjectStore {
         let removed = self.objects.write().remove(key);
         if let Some(prev) = removed {
             self.cache_bytes.fetch_sub(prev.len(), Ordering::Relaxed);
+            self.bump_key_epoch(key);
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    /// Reads multiple keys in a single batch without holding the read lock across disk misses.
+    pub fn get_bytes_batch(&self, keys: &[String]) -> Result<Vec<BatchGetEntry>, FabricError> {
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            out.push((key.clone(), self.get_bytes(key)?));
+        }
+        Ok(out)
     }
 
     pub fn list_prefix(&self, prefix: &str) -> Vec<String> {

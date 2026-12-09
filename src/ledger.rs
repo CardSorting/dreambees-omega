@@ -324,6 +324,10 @@ enum WalWorkerMsg {
         entry: LedgerWalEntry,
         reply: mpsc::SyncSender<Result<(), FabricError>>,
     },
+    AppendBatch {
+        entries: Vec<LedgerWalEntry>,
+        reply: mpsc::SyncSender<Result<(), FabricError>>,
+    },
     Compact {
         snapshot: LedgerState,
         reply: mpsc::SyncSender<Result<(), FabricError>>,
@@ -352,6 +356,8 @@ pub struct D1Ledger {
     pub(crate) state: SharedState<LedgerState>,
     tx_lock: Arc<Mutex<()>>,
     next_seq: Arc<AtomicU64>,
+    catalog_epoch: Arc<AtomicU64>,
+    store_epoch: Arc<AtomicU64>,
     metrics: Arc<PersistenceMetrics>,
     root_dir: Option<PathBuf>,
     wal_worker: Option<Arc<WalWorkerHandle>>,
@@ -374,6 +380,8 @@ impl D1Ledger {
             state: SharedState::default(),
             tx_lock: Arc::new(Mutex::new(())),
             next_seq: Arc::new(AtomicU64::new(1)),
+            catalog_epoch: Arc::new(AtomicU64::new(1)),
+            store_epoch: Arc::new(AtomicU64::new(1)),
             metrics,
             root_dir: None,
             wal_worker: None,
@@ -510,6 +518,8 @@ impl D1Ledger {
             state: SharedState::new(loaded_state),
             tx_lock: Arc::new(Mutex::new(())),
             next_seq: Arc::new(AtomicU64::new(start_seq)),
+            catalog_epoch: Arc::new(AtomicU64::new(1)),
+            store_epoch: Arc::new(AtomicU64::new(1)),
             metrics,
             root_dir: Some(dir),
             wal_worker: Some(Arc::new(worker)),
@@ -526,6 +536,8 @@ impl D1Ledger {
         let join = std::thread::Builder::new()
             .name("d1-wal-worker".to_string())
             .spawn(move || {
+                // Keep WAL file handle open across commits to eliminate per-commit open/close syscalls.
+                let mut wal_file: Option<fs::File> = None;
                 while let Ok(msg) = rx.recv() {
                     let _ = metrics.queue_depth.fetch_update(
                         Ordering::Relaxed,
@@ -534,13 +546,34 @@ impl D1Ledger {
                     );
                     match msg {
                         WalWorkerMsg::Append { entry, reply } => {
-                            let res = Self::write_wal_record(&wal_path, &entry, &metrics);
+                            let res = Self::write_wal_records(
+                                &wal_path,
+                                &mut wal_file,
+                                std::slice::from_ref(&entry),
+                                &metrics,
+                            );
                             if res.is_err() {
+                                wal_file = None;
+                                metrics.worker_errors.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ = reply.send(res);
+                        }
+                        WalWorkerMsg::AppendBatch { entries, reply } => {
+                            let res = Self::write_wal_records(
+                                &wal_path,
+                                &mut wal_file,
+                                &entries,
+                                &metrics,
+                            );
+                            if res.is_err() {
+                                wal_file = None;
                                 metrics.worker_errors.fetch_add(1, Ordering::Relaxed);
                             }
                             let _ = reply.send(res);
                         }
                         WalWorkerMsg::Compact { snapshot, reply } => {
+                            // Release persistent handle before truncating WAL during compaction.
+                            wal_file = None;
                             let res = Self::compact_snapshot(
                                 &wal_path,
                                 &snapshot_path,
@@ -564,22 +597,35 @@ impl D1Ledger {
         })
     }
 
-    fn write_wal_record(
+    fn write_wal_records(
         wal_path: &Path,
-        entry: &LedgerWalEntry,
+        wal_file: &mut Option<fs::File>,
+        entries: &[LedgerWalEntry],
         metrics: &PersistenceMetrics,
     ) -> Result<(), FabricError> {
-        let mut line = serde_json::to_vec(entry)
-            .map_err(|e| FabricError::Internal(format!("failed to serialize WAL entry: {e}")))?;
-        line.push(b'\n');
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::with_capacity(entries.len().saturating_mul(256));
+        for entry in entries {
+            let line = serde_json::to_vec(entry).map_err(|e| {
+                FabricError::Internal(format!("failed to serialize WAL entry: {e}"))
+            })?;
+            buf.extend_from_slice(&line);
+            buf.push(b'\n');
+        }
 
         let t0 = Instant::now();
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(wal_path)
-            .map_err(|e| FabricError::Internal(format!("failed to open WAL: {e}")))?;
-        file.write_all(&line)
+        if wal_file.is_none() {
+            let opened = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(wal_path)
+                .map_err(|e| FabricError::Internal(format!("failed to open WAL: {e}")))?;
+            *wal_file = Some(opened);
+        }
+        let file = wal_file.as_mut().expect("opened WAL file");
+        file.write_all(&buf)
             .map_err(|e| FabricError::Internal(format!("failed to write WAL: {e}")))?;
         let t1 = Instant::now();
         file.sync_data()
@@ -592,10 +638,12 @@ impl D1Ledger {
         metrics
             .wal_sync_us_total
             .fetch_add(t2.duration_since(t1).as_micros() as u64, Ordering::Relaxed);
-        metrics.wal_records.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .wal_records
+            .fetch_add(entries.len() as u64, Ordering::Relaxed);
         metrics
             .wal_bytes
-            .fetch_add(line.len() as u64, Ordering::Relaxed);
+            .fetch_add(buf.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -713,6 +761,7 @@ impl D1Ledger {
         let maybe_snapshot = {
             let mut guard = self.state.write();
             entry.apply(&mut guard);
+            self.bump_epochs_for_entry(&entry);
             if self.wal_worker.is_some()
                 && !self.metrics.compaction_in_progress.load(Ordering::Relaxed)
                 && self.metrics.wal_records.load(Ordering::Relaxed)
@@ -755,6 +804,140 @@ impl D1Ledger {
         }
 
         Ok(output)
+    }
+
+    /// Commits a multi-entry WAL batch atomically in a single `write_all` + single `sync_data()`
+    /// (`O(1)` fsyncs instead of `O(N)` fsyncs) while preserving strict sequential `seq` ordering.
+    pub fn commit_batch<F, T>(&self, plan: F) -> Result<T, FabricError>
+    where
+        F: FnOnce(&LedgerState, u64) -> Result<(Vec<LedgerWalEntry>, T), FabricError>,
+    {
+        let start = Instant::now();
+        let _tx_guard = self
+            .tx_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let base_seq = self.next_seq.load(Ordering::SeqCst);
+        let (entries, output) = {
+            let guard = self.state.read();
+            plan(&guard, base_seq)?
+        };
+        if entries.is_empty() {
+            return Ok(output);
+        }
+        let last_seq = entries
+            .iter()
+            .map(LedgerWalEntry::seq)
+            .max()
+            .unwrap_or(base_seq);
+        self.next_seq
+            .store(last_seq.saturating_add(1), Ordering::SeqCst);
+
+        if let Some(ref worker) = self.wal_worker {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            let msg = WalWorkerMsg::AppendBatch {
+                entries: entries.clone(),
+                reply: reply_tx,
+            };
+            match worker.tx.try_send(msg) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    self.metrics
+                        .rejected_queue_full
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(FabricError::Conflict(
+                        "WAL commit queue full; retry shortly".to_string(),
+                    ));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(FabricError::Internal("WAL worker disconnected".to_string()));
+                }
+            }
+            self.metrics.queue_depth.fetch_add(1, Ordering::Relaxed);
+            reply_rx
+                .recv_timeout(Duration::from_millis(DEFAULT_WAL_QUEUE_TIMEOUT_MS))
+                .map_err(|_| {
+                    self.metrics
+                        .rejected_timeout
+                        .fetch_add(1, Ordering::Relaxed);
+                    FabricError::Internal("WAL batch commit timed out".to_string())
+                })??;
+        }
+
+        let maybe_snapshot = {
+            let mut guard = self.state.write();
+            for entry in &entries {
+                entry.apply(&mut guard);
+                self.bump_epochs_for_entry(entry);
+            }
+            if self.wal_worker.is_some()
+                && !self.metrics.compaction_in_progress.load(Ordering::Relaxed)
+                && self.metrics.wal_records.load(Ordering::Relaxed)
+                    >= DEFAULT_WAL_COMPACTION_THRESHOLD as u64
+            {
+                guard.compacted_seq = guard.last_applied_seq;
+                Some(guard.clone())
+            } else {
+                None
+            }
+        };
+
+        drop(_tx_guard);
+
+        self.metrics
+            .authoritative_seq
+            .store(last_seq, Ordering::Relaxed);
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        self.metrics
+            .last_commit_latency_us
+            .store(elapsed_us, Ordering::Relaxed);
+        self.metrics
+            .commit_latency_us_total
+            .fetch_add(elapsed_us, Ordering::Relaxed);
+        let prev_ewma = self.metrics.ewma_commit_us.load(Ordering::Relaxed);
+        let new_ewma = if prev_ewma == 0 {
+            elapsed_us
+        } else {
+            (prev_ewma * 7 + elapsed_us) / 8
+        };
+        self.metrics
+            .ewma_commit_us
+            .store(new_ewma, Ordering::Relaxed);
+
+        if let (Some(worker), Some(snapshot)) = (&self.wal_worker, maybe_snapshot) {
+            let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+            let _ = worker.tx.try_send(WalWorkerMsg::Compact {
+                snapshot,
+                reply: reply_tx,
+            });
+        }
+
+        Ok(output)
+    }
+
+    fn bump_epochs_for_entry(&self, entry: &LedgerWalEntry) {
+        match entry {
+            LedgerWalEntry::UpdateStoreConfig { .. } => {
+                self.store_epoch.fetch_add(1, Ordering::AcqRel);
+                self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            LedgerWalEntry::UpsertProduct { .. }
+            | LedgerWalEntry::DeleteProduct { .. }
+            | LedgerWalEntry::RecordCheckout { .. }
+            | LedgerWalEntry::CancelOrderRestoreStock { .. } => {
+                self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn catalog_epoch(&self) -> u64 {
+        self.catalog_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn store_epoch(&self) -> u64 {
+        self.store_epoch.load(Ordering::Acquire)
     }
 
     pub fn read_state<F, T>(&self, f: F) -> T

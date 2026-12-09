@@ -1,5 +1,6 @@
 // [LAYER: UI]
 import type {
+  BulkCreateProductsResponse,
   Cart,
   Order,
   PageSummary,
@@ -10,7 +11,9 @@ import type {
   ShippingAddress,
   StoreConfig,
   StorePage,
+  StreamStageFrame,
 } from "../types/store";
+import { streamSseRequest } from "./stream";
 
 const CART_TOKEN_KEY = "dreambees_cart_token";
 const AUTH_TOKEN_KEY = "dreambees_auth_token";
@@ -61,9 +64,14 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
   }
   if (!res.ok) {
-    const msg =
+    const retryAfter = res.headers.get("Retry-After");
+    const lane = res.headers.get("X-Dreambees-Workload-Lane");
+    let msg =
       (data as { message?: string; error?: string } | null)?.message ||
       `Request failed (${res.status})`;
+    if (retryAfter && (res.status === 429 || res.status === 503)) {
+      msg = `${msg} (retry after ${retryAfter}s${lane ? `, lane: ${lane}` : ""})`;
+    }
     throw new Error(msg);
   }
   return data as T;
@@ -227,9 +235,48 @@ export const api = {
       method: "DELETE",
     }),
   adminStats: () =>
-    apiFetch<{ persistence: PersistenceStats; storage: { objects: number; bytes: number } }>(
-      "/api/admin/stats",
-    ),
+    apiFetch<{
+      persistence: PersistenceStats;
+      storage: { objects: number; bytes: number };
+    }>("/api/admin/stats"),
   adminCompact: () =>
     apiFetch<{ compacted: boolean }>("/api/admin/compact", { method: "POST" }),
+  adminCompactStream: (onStage?: (frame: StreamStageFrame) => void) => {
+    const headers = new Headers();
+    const auth = getAuthToken();
+    if (auth) headers.set("Authorization", `Bearer ${auth}`);
+    return streamSseRequest<{ compacted: boolean; persistence: PersistenceStats }>(
+      "/api/admin/compact?stream=1",
+      {
+        method: "POST",
+        headers,
+        onStage,
+      },
+    );
+  },
+  adminBulkCreateProductsStream: (
+    products: Array<{
+      sku: string;
+      title: string;
+      description: string;
+      category: string;
+      price_cents: number;
+      stock_quantity: number;
+      featured?: boolean;
+    }>,
+    onStage?: (frame: StreamStageFrame) => void,
+  ) => {
+    const headers = new Headers({ "Content-Type": "application/json" });
+    const auth = getAuthToken();
+    if (auth) headers.set("Authorization", `Bearer ${auth}`);
+    return streamSseRequest<BulkCreateProductsResponse>(
+      "/api/admin/products/bulk?stream=1",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ products }),
+        onStage,
+      },
+    );
+  },
 };

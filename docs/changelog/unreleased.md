@@ -13,5 +13,11 @@
 - Added atomic `MergeCarts` and `CancelOrderRestoreStock` WAL entries, plus strict order state machine transitions.
 - Added Argon2id password bounds, `POST /api/auth/password` with full session revocation, 5-attempt login lockout, sliding-window rate limiting, `2 MiB` body limit, and `CSP` / `X-Frame-Options` / `nosniff` / `no-store` headers.
 
+### Zenith Workload Isolation, Single-Fsync WAL Batching & Streaming Telemetry
+- Added pure `DOMAIN` workload contracts ([`src/domain/workload/mod.rs`](../../src/domain/workload/mod.rs)) and modular `CORE` `WorkloadIsolationEngine` ([`src/core/workload_isolation/`](../../src/core/workload_isolation/mod.rs)) with 6 bulkhead lanes, per-owner fair-share caps, panic-safe RAII permits, `AsyncSingleFlight` coalescing, epoch-coherent `BoundedLruCache`, and `StreamStageEmitter`.
+- Upgraded `D1Ledger` ([`src/ledger.rs`](../../src/ledger.rs)) with a persistent WAL file descriptor, atomic single-fsync `commit_batch` (`17.9×` faster 25-product disk imports), and monotonic `catalog_epoch` / `store_epoch`; added monotonic epochs to `R2ObjectStore`, `MediaStore`, and `PressBridge`.
+- Refactored `src/api.rs` into modular `src/ui/` adapters (`workload_guard.rs`, `sse.rs`, `media_api.rs`, `admin_api.rs`, `store_api.rs`) with `spawn_blocking` offload, zero-decode `HEAD` / `If-None-Match` (`304`), HTTP byte ranges (`206` / `416`), `Retry-After` on `429`/`503`, `Idempotency-Key` header fallback + race-safe concurrent checkout, and anti-buffered SSE streaming on bulk imports, media uploads, compaction, and live saturation telemetry.
+- Added frontend SSE parser ([`frontend/src/api/stream.ts`](../../frontend/src/api/stream.ts)), SSE-streamed single-fsync bulk product import and WAL compaction controls, milestone documentation dossier ([`docs/zenith-workload-isolation-and-streaming/`](../zenith-workload-isolation-and-streaming/README.md)), and workspace visual-generation skill ([`.agents/skills/omega-architecture-visuals/`](../../.agents/skills/omega-architecture-visuals/SKILL.md)).
+
 ### Storefront & Admin UX Enhancements
 - Added mobile navigation drawer, free-shipping progress bar, low-stock & in-cart badges, catalog sorting, order tracking timeline, and full Admin CRUD for products, orders, promotions, and `HEAV3NS-PRESS` pages.

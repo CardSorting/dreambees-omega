@@ -31,3 +31,4 @@ Welcome to the **Dreambees Omega** documentation portal. All documents follow th
 | **Post-Mortems** | [`post-mortems/README.md`](post-mortems/README.md) | Incident post-mortem template and records |
 | **Roadmap** | [`roadmap/README.md`](roadmap/README.md) | Active (`now`, `next`, `later`) roadmap slices |
 | **Changelog** | [`changelog/README.md`](changelog/README.md) | Change history slices |
+| **Zenith Milestone** | [`zenith-workload-isolation-and-streaming/README.md`](zenith-workload-isolation-and-streaming/README.md) | Workload isolation, single-fsync WAL, SSE streaming & visuals dossier |
