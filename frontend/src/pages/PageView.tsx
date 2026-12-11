@@ -1,28 +1,56 @@
 // [LAYER: UI]
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
-import { api } from "../api/client";
+import { api, apiCache } from "../api/client";
+import { ErrorState, LoadingState } from "../components/StateViews";
 import type { StorePage } from "../types/store";
 
 export function PageView() {
   const { slug } = useParams<{ slug: string }>();
-  const [page, setPage] = useState<StorePage | null>(null);
+  const [page, setPage] = useState<StorePage | null>(() =>
+    slug ? apiCache.peekPage(slug) : null,
+  );
   const [error, setError] = useState<string | null>(null);
 
+  const loadPage = useCallback(
+    async (force = false) => {
+      if (!slug) return;
+      const cached = force ? null : apiCache.peekPage(slug);
+      if (cached) {
+        setPage(cached);
+      } else {
+        setPage(null);
+      }
+      setError(null);
+      try {
+        const fresh = await api.getPage(slug, force);
+        setPage(fresh);
+      } catch (err) {
+        if (!cached) {
+          setError(err instanceof Error ? err.message : "Page not found");
+        }
+      }
+    },
+    [slug],
+  );
+
   useEffect(() => {
-    if (!slug) return;
-    setError(null);
-    api
-      .getPage(slug)
-      .then(setPage)
-      .catch((err) => setError(err instanceof Error ? err.message : "Page not found"));
-  }, [slug]);
+    void loadPage();
+  }, [loadPage]);
 
   if (error) {
-    return <div className="mx-auto max-w-3xl px-4 py-16 text-center text-slate-500">{error}</div>;
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-16">
+        <ErrorState title="Page unavailable" message={error} onRetry={() => void loadPage(true)} />
+      </div>
+    );
   }
   if (!page) {
-    return <div className="mx-auto max-w-3xl px-4 py-16 text-center text-sm text-slate-500">Loading...</div>;
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-16">
+        <LoadingState label="Loading page…" onRetry={() => void loadPage(true)} />
+      </div>
+    );
   }
 
   return (

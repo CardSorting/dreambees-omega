@@ -1,32 +1,66 @@
 // [LAYER: UI]
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { KeyRound, LogOut } from "lucide-react";
-import { api, setAuthToken } from "../api/client";
+import { api, apiCache, setAuthToken } from "../api/client";
+import { ErrorState, LoadingState } from "../components/StateViews";
 import { useStore } from "../context/StoreContext";
 import { formatMoney, type Order } from "../types/store";
 
 export function AccountPage() {
-  const { user, login, register, logout, notify } = useStore();
+  const { user, authChecked, sessionExpired, clearSessionExpired, login, register, logout, notify } =
+    useStore();
   const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
-  const [orders, setOrders] = useState<Order[]>([]);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [orders, setOrders] = useState<Order[]>(() => apiCache.peekMyOrders()?.orders ?? []);
+  const [ordersLoading, setOrdersLoading] = useState(() => Boolean(user) && !apiCache.peekMyOrders());
+  const [ordersError, setOrdersError] = useState<string | null>(null);
 
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [pwSaving, setPwSaving] = useState(false);
 
+  const loadOrders = useCallback(
+    async (force = false) => {
+      if (!user) {
+        setOrders([]);
+        setOrdersLoading(false);
+        setOrdersError(null);
+        return;
+      }
+      const cached = force ? null : apiCache.peekMyOrders();
+      if (cached) {
+        setOrders(cached.orders);
+        setOrdersLoading(false);
+      } else {
+        setOrdersLoading(true);
+      }
+      setOrdersError(null);
+      try {
+        const res = await api.listMyOrders(force);
+        setOrders(res.orders);
+      } catch (err) {
+        if (!cached) {
+          setOrdersError(err instanceof Error ? err.message : "Failed to load order history");
+        }
+      } finally {
+        setOrdersLoading(false);
+      }
+    },
+    [user],
+  );
+
   useEffect(() => {
-    if (user) {
-      api.listMyOrders().then((res) => setOrders(res.orders)).catch(() => {});
-    } else {
-      setOrders([]);
-    }
-  }, [user]);
+    void loadOrders();
+  }, [loadOrders]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authSubmitting) return;
+    setAuthSubmitting(true);
+    clearSessionExpired();
     try {
       if (mode === "login") {
         await login(email, password);
@@ -35,6 +69,8 @@ export function AccountPage() {
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : "Authentication failed", "err");
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 
@@ -54,10 +90,26 @@ export function AccountPage() {
     }
   };
 
+  if (!authChecked) {
+    return (
+      <div className="mx-auto max-w-md px-4 py-14">
+        <LoadingState label="Verifying your session…" />
+      </div>
+    );
+  }
+
   if (!user) {
     return (
       <div className="mx-auto max-w-md px-4 py-14">
         <div className="rounded-2xl border border-slate-200 bg-white p-8">
+          {sessionExpired && (
+            <div
+              role="alert"
+              className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+            >
+              Your session expired. Sign in again to continue.
+            </div>
+          )}
           <div className="flex gap-2 mb-6 rounded-lg bg-slate-100 p-1">
             <button
               type="button"
@@ -115,9 +167,16 @@ export function AccountPage() {
             </div>
             <button
               type="submit"
-              className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 cursor-pointer"
+              disabled={authSubmitting}
+              className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
             >
-              {mode === "login" ? "Sign In" : "Create Account"}
+              {authSubmitting
+                ? mode === "login"
+                  ? "Signing in…"
+                  : "Creating account…"
+                : mode === "login"
+                  ? "Sign In"
+                  : "Create Account"}
             </button>
           </form>
         </div>
@@ -146,7 +205,15 @@ export function AccountPage() {
 
       <div>
         <h2 className="text-lg font-bold text-slate-900 mb-4">Order History</h2>
-        {orders.length === 0 ? (
+        {ordersError && orders.length === 0 ? (
+          <ErrorState
+            title="Unable to load order history"
+            message={ordersError}
+            onRetry={() => void loadOrders(true)}
+          />
+        ) : ordersLoading && orders.length === 0 ? (
+          <LoadingState label="Loading order history…" onRetry={() => void loadOrders(true)} />
+        ) : orders.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
             No orders placed yet.
           </div>

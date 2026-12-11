@@ -2,14 +2,16 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { ArrowRight, ShieldCheck, Truck, Zap } from "lucide-react";
-import { api } from "../api/client";
+import { api, apiCache } from "../api/client";
 import { useStore } from "../context/StoreContext";
 import { formatMoney, type Product } from "../types/store";
 import { ProductCard } from "../components/ProductCard";
 
 export function HomePage() {
   const { store } = useStore();
-  const [products, setProducts] = useState<Product[]>([]);
+  const [products, setProducts] = useState<Product[]>(
+    () => apiCache.peekCatalog()?.products ?? [],
+  );
 
   useEffect(() => {
     api.listCatalog().then((res) => setProducts(res.products)).catch(() => {});

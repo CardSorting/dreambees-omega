@@ -1,23 +1,45 @@
 // [LAYER: UI]
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Search } from "lucide-react";
-import { api } from "../api/client";
+import { api, apiCache } from "../api/client";
 import type { Product } from "../types/store";
 import { ProductCard } from "../components/ProductCard";
+import { ErrorState, LoadingState } from "../components/StateViews";
 
 export function CatalogPage() {
-  const [products, setProducts] = useState<Product[]>([]);
+  const [products, setProducts] = useState<Product[]>(
+    () => apiCache.peekCatalog()?.products ?? [],
+  );
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("All");
   const [sortBy, setSortBy] = useState<"featured" | "price_asc" | "price_desc" | "newest">("featured");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !apiCache.peekCatalog());
+  const [error, setError] = useState<string | null>(null);
+
+  const loadCatalog = useCallback(async (force = false) => {
+    const cached = force ? null : apiCache.peekCatalog();
+    if (cached) {
+      setProducts(cached.products);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+    setError(null);
+    try {
+      const res = await api.listCatalog(undefined, force);
+      setProducts(res.products);
+    } catch (err) {
+      if (!cached) {
+        setError(err instanceof Error ? err.message : "Failed to load catalog");
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    api
-      .listCatalog()
-      .then((res) => setProducts(res.products))
-      .finally(() => setLoading(false));
-  }, []);
+    void loadCatalog();
+  }, [loadCatalog]);
 
   const categories = useMemo(() => {
     const set = new Set<string>(["All"]);
@@ -94,8 +116,14 @@ export function CatalogPage() {
         ))}
       </div>
 
-      {loading ? (
-        <div className="py-16 text-center text-sm text-slate-500">Loading catalog...</div>
+      {error && products.length === 0 ? (
+        <ErrorState
+          title="Unable to load catalog"
+          message={error}
+          onRetry={() => void loadCatalog(true)}
+        />
+      ) : loading ? (
+        <LoadingState label="Loading catalog…" onRetry={() => void loadCatalog(true)} />
       ) : filtered.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-300 bg-white py-16 text-center text-sm text-slate-500">
           No products match your filter.

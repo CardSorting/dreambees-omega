@@ -1,39 +1,70 @@
 // [LAYER: UI]
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { ArrowLeft, Package, ShoppingBag } from "lucide-react";
-import { api } from "../api/client";
+import { api, apiCache } from "../api/client";
+import { ErrorState, LoadingState } from "../components/StateViews";
 import { useStore } from "../context/StoreContext";
 import { formatMoney, type Product } from "../types/store";
 
 export function ProductPage() {
   const { id } = useParams<{ id: string }>();
   const { addToCart, notify } = useStore();
-  const [product, setProduct] = useState<Product | null>(null);
+  const [product, setProduct] = useState<Product | null>(() =>
+    id ? apiCache.peekProduct(id) : null,
+  );
   const [qty, setQty] = useState(1);
   const [error, setError] = useState<string | null>(null);
 
+  const loadProduct = useCallback(
+    async (force = false) => {
+      if (!id) return;
+      const cached = force ? null : apiCache.peekProduct(id);
+      if (cached) {
+        setProduct(cached);
+      } else if (force) {
+        setProduct(null);
+      }
+      setError(null);
+      try {
+        const fresh = await api.getProduct(id, force);
+        setProduct(fresh);
+      } catch (err) {
+        if (!cached) {
+          setError(err instanceof Error ? err.message : "Product not found");
+        }
+      }
+    },
+    [id],
+  );
+
   useEffect(() => {
-    if (!id) return;
-    api
-      .getProduct(id)
-      .then(setProduct)
-      .catch((err) => setError(err instanceof Error ? err.message : "Product not found"));
-  }, [id]);
+    void loadProduct();
+  }, [loadProduct]);
 
   if (error) {
     return (
-      <div className="mx-auto max-w-4xl px-4 py-16 text-center">
-        <p className="text-slate-600 mb-4">{error}</p>
-        <Link to="/catalog" className="text-sm font-semibold text-amber-700 hover:underline">
-          Back to catalog
-        </Link>
+      <div className="mx-auto max-w-2xl px-4 py-16">
+        <ErrorState
+          title="Unable to load product"
+          message={error}
+          onRetry={() => void loadProduct(true)}
+          secondaryAction={
+            <Link to="/catalog" className="text-xs font-semibold text-amber-700 hover:underline px-2">
+              Back to catalog
+            </Link>
+          }
+        />
       </div>
     );
   }
 
   if (!product) {
-    return <div className="mx-auto max-w-4xl px-4 py-16 text-center text-sm text-slate-500">Loading...</div>;
+    return (
+      <div className="mx-auto max-w-4xl px-4 py-16">
+        <LoadingState label="Loading product…" onRetry={() => void loadProduct(true)} />
+      </div>
+    );
   }
 
   const available = Math.max(0, product.stock_quantity - product.reserved_quantity);

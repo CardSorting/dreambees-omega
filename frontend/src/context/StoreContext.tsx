@@ -1,7 +1,44 @@
 // [LAYER: UI]
-import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { api, getAuthToken, setAuthToken } from "../api/client";
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import {
+  api,
+  apiCache,
+  ApiError,
+  AUTH_TOKEN_KEY,
+  clearInflightGets,
+  getAuthToken,
+  SESSION_EXPIRED_EVENT,
+  setAuthToken,
+} from "../api/client";
+import { emitCacheInvalidation } from "../lib/cache-bus";
 import type { Cart, PageSummary, PublicUser, StoreConfig } from "../types/store";
+
+const USER_CACHE_KEY = "dreambees_user_cache_v1";
+
+function loadCachedUser(): PublicUser | null {
+  if (typeof sessionStorage === "undefined" || !getAuthToken()) return null;
+  try {
+    const raw = sessionStorage.getItem(USER_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PublicUser>;
+    return parsed?.id && parsed?.email ? (parsed as PublicUser) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedUser(user: PublicUser | null): void {
+  if (typeof sessionStorage === "undefined") return;
+  try {
+    if (user) {
+      sessionStorage.setItem(USER_CACHE_KEY, JSON.stringify(user));
+    } else {
+      sessionStorage.removeItem(USER_CACHE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface ToastMsg {
   id: number;
@@ -15,7 +52,11 @@ interface StoreContextValue {
   cart: Cart | null;
   user: PublicUser | null;
   loading: boolean;
-  refreshStore: () => Promise<void>;
+  authChecked: boolean;
+  storeError: string | null;
+  sessionExpired: boolean;
+  clearSessionExpired: () => void;
+  refreshStore: (force?: boolean) => Promise<void>;
   refreshCart: () => Promise<void>;
   addToCart: (productId: string, quantity?: number) => Promise<void>;
   updateCartQty: (productId: string, quantity: number) => Promise<void>;
@@ -30,12 +71,21 @@ interface StoreContextValue {
 const StoreContext = createContext<StoreContextValue | null>(null);
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
-  const [store, setStore] = useState<StoreConfig | null>(null);
-  const [pages, setPages] = useState<PageSummary[]>([]);
+  const initialMeta = apiCache.peekStore();
+  const [store, setStore] = useState<StoreConfig | null>(() => initialMeta?.store ?? null);
+  const [pages, setPages] = useState<PageSummary[]>(() => initialMeta?.pages ?? []);
   const [cart, setCart] = useState<Cart | null>(null);
-  const [user, setUser] = useState<PublicUser | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [user, setUser] = useState<PublicUser | null>(() => loadCachedUser());
+  const [loading, setLoading] = useState(() => !initialMeta);
+  const [authChecked, setAuthChecked] = useState(() => !getAuthToken() || Boolean(loadCachedUser()));
+  const [storeError, setStoreError] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [toasts, setToasts] = useState<ToastMsg[]>([]);
+
+  const authEpochRef = useRef(0);
+  const lastAuthenticatedAtRef = useRef(0);
+
+  const clearSessionExpired = useCallback(() => setSessionExpired(false), []);
 
   const notify = useCallback((text: string, kind: "ok" | "err" = "ok") => {
     const id = Date.now() + Math.random();
@@ -45,44 +95,117 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }, 3200);
   }, []);
 
-  const refreshStore = useCallback(async () => {
-    const res = await api.getStore();
-    setStore(res.store);
-    setPages(res.pages);
+  const refreshStore = useCallback(async (force = false) => {
+    setStoreError(null);
+    try {
+      const res = await api.getStore(force);
+      setStore(res.store);
+      setPages(res.pages);
+    } catch (err) {
+      setStoreError(err instanceof Error ? err.message : "Failed to load store");
+      throw err;
+    }
   }, []);
 
   const refreshCart = useCallback(async () => {
-    const c = await api.getCart();
-    setCart(c);
+    try {
+      const c = await api.getCart();
+      setCart(c);
+    } catch {
+      // non-fatal background cart hydration
+    }
+  }, []);
+
+  const hydrateSession = useCallback(async (epoch: number) => {
+    if (!getAuthToken()) {
+      if (epoch === authEpochRef.current) {
+        saveCachedUser(null);
+        setUser(null);
+        setAuthChecked(true);
+      }
+      return;
+    }
+    try {
+      const me = await api.me();
+      if (epoch !== authEpochRef.current) return;
+      saveCachedUser(me.user);
+      setUser(me.user);
+      setSessionExpired(false);
+    } catch (err) {
+      if (epoch !== authEpochRef.current) return;
+      // Only clear credentials on definitive 401 — never log out on transient network/timeout errors
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthToken(null);
+        saveCachedUser(null);
+        clearInflightGets();
+        emitCacheInvalidation("session");
+        setUser(null);
+        setSessionExpired(true);
+      }
+    } finally {
+      if (epoch === authEpochRef.current) {
+        setAuthChecked(true);
+      }
+    }
   }, []);
 
   useEffect(() => {
-    let mounted = true;
-    async function init() {
+    const epoch = ++authEpochRef.current;
+    void (async () => {
       try {
         await Promise.all([
-          refreshStore(),
+          refreshStore().catch(() => undefined),
           refreshCart(),
-          (async () => {
-            if (getAuthToken()) {
-              try {
-                const me = await api.me();
-                if (mounted) setUser(me.user);
-              } catch {
-                setAuthToken(null);
-              }
-            }
-          })(),
+          hydrateSession(epoch),
         ]);
       } finally {
-        if (mounted) setLoading(false);
+        if (epoch === authEpochRef.current) {
+          setLoading(false);
+        }
       }
-    }
-    init();
-    return () => {
-      mounted = false;
+    })();
+  }, [refreshStore, refreshCart, hydrateSession]);
+
+  // Global 401 session expiry listener
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onExpired = () => {
+      if (Date.now() - lastAuthenticatedAtRef.current < 2_000) return;
+      if (!getAuthToken()) return;
+      authEpochRef.current += 1;
+      clearInflightGets();
+      emitCacheInvalidation("session");
+      setAuthToken(null);
+      saveCachedUser(null);
+      setUser(null);
+      setAuthChecked(true);
+      setSessionExpired(true);
     };
-  }, [refreshStore, refreshCart]);
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+  }, []);
+
+  // Cross-tab auth synchronization
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== AUTH_TOKEN_KEY) return;
+      const epoch = ++authEpochRef.current;
+      clearInflightGets();
+      emitCacheInvalidation("session");
+      if (!e.newValue) {
+        saveCachedUser(null);
+        setUser(null);
+        setAuthChecked(true);
+        void refreshCart();
+      } else {
+        void hydrateSession(epoch);
+        void refreshCart();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [hydrateSession, refreshCart]);
 
   const addToCart = useCallback(
     async (productId: string, quantity = 1) => {
@@ -125,9 +248,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(
     async (email: string, password: string) => {
       const res = await api.login({ email, password });
+      authEpochRef.current += 1;
+      clearInflightGets();
+      emitCacheInvalidation("session");
       setAuthToken(res.token);
+      saveCachedUser(res.user);
+      lastAuthenticatedAtRef.current = Date.now();
+      setSessionExpired(false);
       setUser(res.user);
-      await refreshCart();
+      setAuthChecked(true);
+      setLoading(false);
+      // Hydrate cart in the background without blocking login completion
+      void refreshCart();
       notify(`Signed in as ${res.user.name}`);
       return res.user;
     },
@@ -137,9 +269,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const register = useCallback(
     async (email: string, name: string, password: string) => {
       const res = await api.register({ email, name, password });
+      authEpochRef.current += 1;
+      clearInflightGets();
+      emitCacheInvalidation("session");
       setAuthToken(res.token);
+      saveCachedUser(res.user);
+      lastAuthenticatedAtRef.current = Date.now();
+      setSessionExpired(false);
       setUser(res.user);
-      await refreshCart();
+      setAuthChecked(true);
+      setLoading(false);
+      void refreshCart();
       notify(`Welcome, ${res.user.name}`);
       return res.user;
     },
@@ -147,12 +287,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
+    authEpochRef.current += 1;
+    clearInflightGets();
+    emitCacheInvalidation("session");
+    const hadToken = Boolean(getAuthToken());
+    setAuthToken(null);
+    saveCachedUser(null);
+    setUser(null);
+    setAuthChecked(true);
+    setSessionExpired(false);
+    setLoading(false);
     try {
-      await api.logout();
+      if (hadToken) {
+        await api.logout();
+      }
+    } catch {
+      // local session already cleared even if server revoke fails
     } finally {
-      setAuthToken(null);
-      setUser(null);
-      await refreshCart();
+      void refreshCart();
       notify("Signed out");
     }
   }, [refreshCart, notify]);
@@ -165,6 +317,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         cart,
         user,
         loading,
+        authChecked,
+        storeError,
+        sessionExpired,
+        clearSessionExpired,
         refreshStore,
         refreshCart,
         addToCart,
